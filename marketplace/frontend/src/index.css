@@ -1,0 +1,48 @@
+@import "tailwindcss";
+@import url("https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap");
+
+/* =============================================================================
+   THEME — decisiones de diseño explicadas
+   =============================================================================
+   Paleta: verde bosque oscuro + blanco tiza + ámbar mineral.
+   Evitamos deliberadamente el crema+terracota o negro+neón que domina el
+   diseño "generico IA" -- para un marketplace de SUPLEMENTOS, el verde
+   profundo comunica "natural / salud" sin caer en el verde-menta generico
+   de cualquier app de wellness. El ambar funciona como acento de accion
+   (botones, precios, estados) y evoca el color de muchos frascos de
+   suplementos reales (vidrio ambar), asi que no es arbitrario.
+
+   Tipografia: Barlow Condensed (display, condensada, en mayusculas para
+   titulos) referencia directa a las tablas "Supplement Facts" que cualquier
+   consumidor de suplementos reconoce de memoria. Inter para cuerpo de texto,
+   por legibilidad neutra en parrafos largos (descripciones, reviews).
+============================================================================= */
+@theme {
+  --color-forest-950: #0f2a20;
+  --color-forest-900: #1b3b2f;
+  --color-forest-700: #2c5745;
+  --color-forest-500: #467764;
+  --color-chalk-100: #f7f5ef;
+  --color-chalk-200: #ece8dc;
+  --color-amber-600: #c98a3e;
+  --color-amber-700: #a86d2b;
+  --color-danger: #a3352f;
+
+  --font-display: "Barlow Condensed", sans-serif;
+  --font-body: "Inter", sans-serif;
+}
+
+body {
+  background-color: var(--color-chalk-100);
+  color: var(--color-forest-950);
+  font-family: var(--font-body);
+}
+
+/* Utilidad reusada por el "elemento de firma" del diseno: la etiqueta tipo
+   Supplement Facts en las cards de producto (ver ProductCard.tsx). Una
+   linea gruesa que separa el nombre del producto de sus datos, igual que
+   la barra negra debajo de "Supplement Facts" en una etiqueta real. */
+.facts-divider {
+  border-top: 6px solid var(--color-forest-950);
+  border-bottom: 1px solid var(--color-forest-950);
+}

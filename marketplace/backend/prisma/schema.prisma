@@ -1,0 +1,273 @@
+// ==========================================================================
+// SCHEMA PRISMA — Marketplace de Suplementos (multi-vendor)
+// ==========================================================================
+// DECISIÓN DE DISEÑO GENERAL:
+// Usamos PostgreSQL relacional porque el dominio tiene integridad referencial
+// crítica: un pedido no puede existir sin usuario, un item de orden no puede
+// referenciar un producto inexistente, el stock no puede ir negativo, etc.
+// Todo esto se garantiza con FKs + transacciones, algo que en NoSQL tendrías
+// que reimplementar a mano en la capa de aplicación (más riesgo de bugs).
+// ==========================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// --------------------------------------------------------------------------
+// ROLES DE USUARIO
+// --------------------------------------------------------------------------
+// DECISIÓN: un solo modelo `User` con un enum `Role`, en vez de tablas
+// separadas (Buyer, Vendor, Admin). ¿Por qué?
+// - Un usuario puede ser comprador Y vendedor a la vez (caso real: alguien
+//   compra en el marketplace y también vende su marca).
+// - Evita duplicar lógica de auth (login, password reset, etc.) por rol.
+// - El perfil de "Vendor" se modela como una entidad RELACIONADA (Store),
+//   no como un tipo de usuario distinto. Así un User puede tener 0 o 1 Store.
+enum Role {
+  BUYER
+  VENDOR
+  ADMIN
+}
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash  String
+  fullName      String
+  role          Role     @default(BUYER)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // Relaciones
+  store         Store?          // si el user decide vender, tiene una Store
+  orders        Order[]         // pedidos que hizo como comprador
+  reviews       Review[]        // reseñas que escribió
+  addresses     Address[]
+
+  @@map("users")
+}
+
+model Address {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  street    String
+  city      String
+  state     String
+  zipCode   String
+  country   String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@map("addresses")
+}
+
+// --------------------------------------------------------------------------
+// TIENDAS (VENDEDORES)
+// --------------------------------------------------------------------------
+// DECISIÓN: Store es una entidad propia, no un campo en User. Motivo:
+// - Necesita su propio ciclo de vida: aprobación por admin (verified),
+//   info fiscal, rating agregado, políticas de envío, etc.
+// - Un futuro requerimiento típico ("empresa con 2 usuarios administrando
+//   la misma tienda") se resuelve fácil si Store no está atado 1:1 rígido
+//   a un solo User desde el modelo (lo dejamos 1:1 ahora, pero migrar a
+//   N:M con una tabla StoreMember es trivial más adelante).
+model Store {
+  id          String   @id @default(uuid())
+  ownerId     String   @unique
+  owner       User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  name        String
+  slug        String   @unique   // usado en URLs: /tiendas/nutrimax
+  description String?
+  logoUrl     String?
+  isVerified  Boolean  @default(false) // admin aprueba antes de vender
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  products    Product[]
+  subOrders   SubOrder[]
+
+  @@map("stores")
+}
+
+// --------------------------------------------------------------------------
+// CATÁLOGO
+// --------------------------------------------------------------------------
+model Category {
+  id       String     @id @default(uuid())
+  name     String     @unique
+  slug     String     @unique
+  products Product[]
+
+  @@map("categories")
+}
+
+// DECISIÓN: el stock vive DENTRO de Product (campo `stock`), no en una tabla
+// aparte de "Inventory". Para un marketplace de este tamaño es suficiente y
+// evita joins innecesarios. Si más adelante necesitás variantes (ej: mismo
+// suplemento en sabor vainilla/chocolate, o 500g/1kg), ahí SÍ conviene
+// separar en `ProductVariant` — lo dejo como nota de evolución en el README.
+model Product {
+  id          String   @id @default(uuid())
+  storeId     String
+  store       Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id])
+
+  name        String
+  slug        String   @unique
+  description String
+  // DECISIÓN: precio en centavos (Int), no Float/Decimal directo en el campo.
+  // Los floats tienen errores de redondeo con dinero (0.1 + 0.2 !== 0.3).
+  // Guardar en centavos como entero evita ese problema sin depender de
+  // que cada capa maneje Decimal correctamente.
+  priceCents  Int
+  currency    String   @default("USD")
+  stock       Int      @default(0)
+  imageUrl    String?
+  isActive    Boolean  @default(true) // el vendedor puede despublicar sin borrar
+
+  // Campos específicos del dominio "suplementos" — regulatorios/informativos
+  brand           String?
+  servingSize     String?
+  servingsPerContainer Int?
+  ingredients     String?  // texto libre; si crece, separar a tabla Ingredient
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  orderItems  OrderItem[]
+  reviews     Review[]
+
+  @@index([storeId])
+  @@index([categoryId])
+  @@map("products")
+}
+
+// --------------------------------------------------------------------------
+// ÓRDENES
+// --------------------------------------------------------------------------
+// DECISIÓN CLAVE: en un marketplace multi-vendor, un carrito puede tener
+// productos de VARIOS vendedores distintos. Si modelamos "Order" como una
+// sola entidad plana, mezclamos productos de distintas tiendas en un mismo
+// pedido, lo cual complica pagos (cada vendedor cobra su parte), envíos
+// (cada vendedor despacha su parte) y estados (un vendedor puede marcar
+// "enviado" mientras otro sigue "pendiente").
+//
+// Por eso separamos:
+//   Order        -> el "carrito pagado" del comprador (nivel checkout)
+//   SubOrder      -> el recorte de esa Order que le corresponde a CADA tienda
+//   OrderItem    -> los productos individuales, siempre dentro de un SubOrder
+//
+// Esto es el patrón estándar de marketplaces reales (Amazon, MercadoLibre):
+// el comprador ve "1 pedido", pero por dentro son N sub-pedidos, uno por
+// vendedor, cada uno con su propio estado y tracking.
+enum OrderStatus {
+  PENDING     // creada, esperando pago
+  PAID        // pago confirmado (simulado por ahora)
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+model Order {
+  id            String      @id @default(uuid())
+  buyerId       String
+  buyer         User        @relation(fields: [buyerId], references: [id])
+  totalCents    Int         // suma de todos los sub-orders, para mostrar rápido
+  currency      String      @default("USD")
+  shippingAddress Json      // snapshot de la dirección al momento de comprar
+                             // (si el user borra/edita su address después,
+                             // el pedido histórico no debe cambiar)
+  createdAt     DateTime    @default(now())
+
+  subOrders     SubOrder[]
+  payment       Payment?
+
+  @@map("orders")
+}
+
+model SubOrder {
+  id          String      @id @default(uuid())
+  orderId     String
+  order       Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  storeId     String
+  store       Store       @relation(fields: [storeId], references: [id])
+  status      OrderStatus @default(PENDING)
+  subtotalCents Int
+  items       OrderItem[]
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  @@index([storeId])
+  @@map("sub_orders")
+}
+
+model OrderItem {
+  id           String   @id @default(uuid())
+  subOrderId   String
+  subOrder     SubOrder @relation(fields: [subOrderId], references: [id], onDelete: Cascade)
+  productId    String
+  product      Product  @relation(fields: [productId], references: [id])
+  // DECISIÓN: guardamos snapshot del nombre y precio al momento de compra.
+  // Si el vendedor luego cambia el precio o el nombre del producto, el
+  // historial de pedidos NO debe cambiar retroactivamente.
+  productName  String
+  unitPriceCents Int
+  quantity     Int
+
+  @@map("order_items")
+}
+
+// --------------------------------------------------------------------------
+// PAGOS (simulados por ahora)
+// --------------------------------------------------------------------------
+// DECISIÓN: aislamos Payment en su propia tabla/módulo con un campo
+// `provider` y `providerRef`. Así, cuando integres Stripe/Mercado Pago
+// real, no tocás el modelo de Order ni de checkout: solo reemplazás la
+// implementación del servicio que crea/confirma el Payment. Esto es el
+// patrón "puerto y adaptador" (hexagonal): el dominio no sabe si el pago
+// es simulado o real.
+enum PaymentStatus {
+  SIMULATED_SUCCESS
+  SIMULATED_FAILED
+  PENDING
+}
+
+model Payment {
+  id          String        @id @default(uuid())
+  orderId     String        @unique
+  order       Order         @relation(fields: [orderId], references: [id])
+  provider    String        @default("SIMULATED") // luego: "stripe", "mercadopago"
+  providerRef String?       // id de transacción externo, cuando aplique
+  amountCents Int
+  status      PaymentStatus @default(PENDING)
+  createdAt   DateTime      @default(now())
+
+  @@map("payments")
+}
+
+// --------------------------------------------------------------------------
+// RESEÑAS
+// --------------------------------------------------------------------------
+model Review {
+  id        String   @id @default(uuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  rating    Int      // 1-5, validado en la capa de aplicación (DTO)
+  comment   String?
+  createdAt DateTime @default(now())
+
+  // DECISIÓN: un usuario solo puede reseñar un producto una vez.
+  // (En un sistema más estricto, además validaríamos "solo si lo compró".)
+  @@unique([productId, userId])
+  @@map("reviews")
+}
